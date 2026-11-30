@@ -1,10 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { supabase } from '../../lib/supabase';
 import { logActivity, logStaffActivity } from './activityStore';
-import { InventoryItem, loadInventory, priceFor, ProductCategory, purchaseItems, restockItems } from './inventoryStore';
-// Customer accounts + online orders, shared by the customer shop (index) and the admin screen.
-// Everything is stored on this device/browser with AsyncStorage. See the note about a real backend.
+import { InventoryItem, loadInventory, ProductCategory } from './inventoryStore';
 
-// ---------- formatting helpers (used by several screens) ----------
 export const peso = (n: number) => '₱' + n.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -81,26 +79,8 @@ export interface OnlineOrder {
 }
 
 // ---------- storage helpers ----------
-const ACCOUNTS_KEY = 'bt_customers';
+// Accounts and orders now live in Supabase. Only the "who is logged in" id stays on the phone.
 const SESSION_KEY = 'bt_current_customer';
-const ORDERS_KEY = 'bt_orders';
-const SEQ_KEY = 'bt_order_seq';
-
-async function readJson<T>(key: string, fallback: T): Promise<T> {
-  try {
-    const raw = await AsyncStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-const writeJson = async (key: string, value: unknown) => {
-  try {
-    await AsyncStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // storage unavailable
-  }
-};
 
 // ---------- password hashing (SHA-256 with a random salt, no extra package needed) ----------
 const K: number[] = [];
@@ -196,7 +176,7 @@ export function sha256(message: string): string {
   return h.map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
 }
 
-// ---------- customer accounts ----------
+// ---------- customer accounts (Supabase: customer table, app_register / app_login functions) ----------
 export const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const PHONE_PATTERN = /^\+?[0-9][0-9\s-]{8,14}$/;
 export const USERNAME_PATTERN = /^[A-Za-z0-9_.]{3,20}$/;
@@ -212,19 +192,21 @@ export interface RegistrationInput {
 export type AuthResult = { ok: true; customer: PublicCustomer } | { ok: false; error: string };
 const fail = (error: string): AuthResult => ({ ok: false, error });
 
-const toPublic = (a: CustomerAccount): PublicCustomer => ({
-  id: a.id,
-  firstName: a.firstName,
-  lastName: a.lastName,
-  username: a.username,
-  email: a.email,
-  phone: a.phone,
-  createdAt: a.createdAt,
+const CUSTOMER_COLUMNS = 'customer_id, username, first_name, last_name, email, phone, created_at';
+const rowToCustomer = (r: any): PublicCustomer => ({
+  id: String(r.customer_id),
+  firstName: r.first_name,
+  lastName: r.last_name,
+  username: r.username,
+  email: r.email,
+  phone: r.phone ?? '',
+  createdAt: r.created_at,
 });
 
 export async function loadCustomers(): Promise<PublicCustomer[]> {
-  const list = await readJson<CustomerAccount[]>(ACCOUNTS_KEY, []);
-  return list.map(toPublic);
+  const { data, error } = await supabase.from('customer').select(CUSTOMER_COLUMNS).order('created_at', { ascending: false });
+  if (error) return [];
+  return ((data ?? []) as any[]).map(rowToCustomer);
 }
 
 export async function registerCustomer(input: RegistrationInput): Promise<AuthResult> {
@@ -241,48 +223,42 @@ export async function registerCustomer(input: RegistrationInput): Promise<AuthRe
   if (!PHONE_PATTERN.test(phone)) return fail('Please enter a valid phone number.');
   if (input.password.length < 8) return fail('Password must be at least 8 characters.');
 
-  const accounts = await readJson<CustomerAccount[]>(ACCOUNTS_KEY, []);
-  if (accounts.some((a) => a.username.toLowerCase() === username.toLowerCase())) return fail('That username is already taken.');
-  if (accounts.some((a) => a.email.toLowerCase() === email.toLowerCase())) return fail('An account with this email already exists.');
+  const { data, error } = await supabase.rpc('app_register', {
+    p_username: username,
+    p_first_name: firstName,
+    p_last_name: lastName,
+    p_email: email,
+    p_phone: phone,
+    p_password: input.password,
+  });
+  if (error || !data) return fail(error?.message || 'We could not create your account. Please try again.');
 
-  const salt = Math.random().toString(36).slice(2) + Date.now().toString(36);
-  const account: CustomerAccount = {
-    id: `c${Date.now()}${Math.floor(Math.random() * 1000)}`,
-    firstName,
-    lastName,
-    username,
-    email,
-    phone,
-    createdAt: new Date().toISOString(),
-    salt,
-    passwordHash: sha256(`${salt}:${input.password}`),
-  };
-  await writeJson(ACCOUNTS_KEY, [account, ...accounts]);
-  await AsyncStorage.setItem(SESSION_KEY, account.id);
+  const customer = data as PublicCustomer;
+  await AsyncStorage.setItem(SESSION_KEY, customer.id);
   await logActivity('customer', username, 'Registered account', `${firstName} ${lastName} · ${email}`);
-  return { ok: true, customer: toPublic(account) };
+  return { ok: true, customer };
 }
 
 export async function loginCustomer(identifier: string, password: string): Promise<AuthResult> {
-  const id = identifier.trim().toLowerCase();
+  const id = identifier.trim();
   if (!id || !password) return fail('Enter your username (or email) and password.');
-  const accounts = await readJson<CustomerAccount[]>(ACCOUNTS_KEY, []);
-  const account = accounts.find((a) => a.username.toLowerCase() === id || a.email.toLowerCase() === id);
-  if (!account || sha256(`${account.salt}:${password}`) !== account.passwordHash) {
-    return fail('Incorrect username or password.');
-  }
-  await AsyncStorage.setItem(SESSION_KEY, account.id);
-  await logActivity('customer', account.username, 'Logged in');
-  return { ok: true, customer: toPublic(account) };
+
+  const { data, error } = await supabase.rpc('app_login', { p_identifier: id, p_password: password });
+  if (error || !data) return fail(error?.message || 'Incorrect username or password.');
+
+  const customer = data as PublicCustomer;
+  await AsyncStorage.setItem(SESSION_KEY, customer.id);
+  await logActivity('customer', customer.username, 'Logged in');
+  return { ok: true, customer };
 }
 
 export async function getSessionCustomer(): Promise<PublicCustomer | null> {
   try {
     const id = await AsyncStorage.getItem(SESSION_KEY);
     if (!id) return null;
-    const accounts = await readJson<CustomerAccount[]>(ACCOUNTS_KEY, []);
-    const account = accounts.find((a) => a.id === id);
-    return account ? toPublic(account) : null;
+    const { data, error } = await supabase.from('customer').select(CUSTOMER_COLUMNS).eq('customer_id', Number(id)).maybeSingle();
+    if (error || !data) return null;
+    return rowToCustomer(data);
   } catch {
     return null;
   }
@@ -294,24 +270,86 @@ export async function clearSession(): Promise<void> {
   } catch {
     // nothing to do
   }
+  try {
+    // also ends a Google login, so it does not sign the person back in on the next load
+    await supabase.auth.signOut();
+  } catch {
+    // nothing to do
+  }
 }
 
-// ---------- online orders ----------
+// ---------- online orders (Supabase: transactions, purchase_item, payment_method) ----------
+const SELECT_ORDERS = `
+  tx_id, order_no, customer_id, address, tx_date, total_amount, discount_amount, status,
+  eta_from, eta_to, status_history,
+  customer ( first_name, last_name, username, email, phone ),
+  payment_method ( provider, status, reference ),
+  purchase_item (
+    purchase_id, quantity, price_at_sale, texture, style,
+    inventory_stock ( size, product_type ( app_id, product_name, category ( category_name ) ) )
+  )
+`;
+
+function rowToOrder(t: any): OnlineOrder {
+  const pay = (t.payment_method ?? [])[0];
+  const c = t.customer;
+  const items: OrderLine[] = [...(t.purchase_item ?? [])]
+    .sort((a: any, b: any) => a.purchase_id - b.purchase_id)
+    .map((l: any) => ({
+      productId: l.inventory_stock?.product_type?.app_id ?? '',
+      name: l.inventory_stock?.product_type?.product_name ?? 'Removed product',
+      category: (l.inventory_stock?.product_type?.category?.category_name ?? 'BEDSHEETS') as ProductCategory,
+      size: l.inventory_stock?.size ?? '',
+      texture: l.texture ?? '',
+      style: l.style ?? '',
+      price: Number(l.price_at_sale),
+      quantity: l.quantity,
+    }));
+  return {
+    id: t.order_no,
+    customerId: String(t.customer_id ?? ''),
+    customerName: c ? `${c.first_name} ${c.last_name}` : 'Deleted customer',
+    username: c?.username ?? '',
+    email: c?.email ?? '',
+    phone: c?.phone ?? '',
+    address: t.address ?? '',
+    items,
+    total: Number(t.total_amount),
+    payment: (pay?.provider ?? 'Cash on Delivery') as PaymentMethod,
+    paid: pay?.status === 'Completed',
+    ...(pay?.reference ? { paymentRef: pay.reference } : {}),
+    status: t.status as OrderStatus,
+    placedAt: t.tx_date,
+    etaFrom: t.eta_from,
+    etaTo: t.eta_to,
+    history: Array.isArray(t.status_history) ? t.status_history : [],
+  };
+}
+
 export async function loadOrders(): Promise<OnlineOrder[]> {
-  return readJson<OnlineOrder[]>(ORDERS_KEY, []);
+  const { data, error } = await supabase.from('transactions').select(SELECT_ORDERS).order('tx_date', { ascending: false });
+  if (error) return [];
+  return ((data ?? []) as any[]).map(rowToOrder);
 }
 
 export async function loadOrdersFor(customerId: string): Promise<OnlineOrder[]> {
-  return (await loadOrders()).filter((o) => o.customerId === customerId);
+  const { data, error } = await supabase
+    .from('transactions')
+    .select(SELECT_ORDERS)
+    .eq('customer_id', Number(customerId))
+    .order('tx_date', { ascending: false });
+  if (error) return [];
+  return ((data ?? []) as any[]).map(rowToOrder);
 }
 
-const pad = (n: number, width = 2) => String(n).padStart(width, '0');
-const addDays = (iso: string, days: number) => {
-  const d = new Date(iso);
-  d.setDate(d.getDate() + days);
-  return d.toISOString();
-};
+async function loadOrderByNo(orderNo: string): Promise<OnlineOrder | null> {
+  const { data, error } = await supabase.from('transactions').select(SELECT_ORDERS).eq('order_no', orderNo).maybeSingle();
+  if (error || !data) return null;
+  return rowToOrder(data);
+}
 
+// Calls TRANSACTION place_order in the database: checks stock, deducts it, saves the order and
+// the payment together. If anything fails, nothing is saved (ROLLBACK).
 export async function placeOrder(params: {
   customer: PublicCustomer;
   address: string;
@@ -323,92 +361,51 @@ export async function placeOrder(params: {
   if (address.length < 10) return { ok: false, message: 'Please enter your complete delivery address.' };
   if (params.lines.length === 0) return { ok: false, message: 'Your cart is empty.' };
 
-  // Every piece must be a real size, texture and style of an active product
-  const catalog = await loadInventory();
-  for (const l of params.lines) {
-    const p = catalog.find((i) => i.id === l.productId);
-    if (!p || !p.active || !(l.size in p.stock) || !p.textures.includes(l.texture) || !p.styles.includes(l.style) || l.quantity < 1) {
-      return { ok: false, message: 'An item in your cart is no longer available. Please add it again.' };
-    }
-  }
-
-  // Checks the stock and deducts it in one step (all or nothing)
-  const result = await purchaseItems(params.lines.map((l) => ({ productId: l.productId, size: l.size, quantity: l.quantity })));
-  if (!result.ok) return { ok: false, message: result.message, inventory: result.inventory };
-
-  const items: OrderLine[] = params.lines.map((l) => {
-    const p = result.inventory.find((i) => i.id === l.productId)!;
-    return {
-      productId: p.id,
-      name: p.name,
-      category: p.category,
+  const { data: orderNo, error } = await supabase.rpc('place_order', {
+    p_customer_id: Number(params.customer.id),
+    p_items: params.lines.map((l) => ({
+      app_id: l.productId,
       size: l.size,
       texture: l.texture,
       style: l.style,
-      price: priceFor(p, l.size),
       quantity: l.quantity,
-    };
+    })),
+    p_provider: params.payment,
+    p_address: address,
+    p_reference: (params.paymentRef || '').trim().slice(0, 40) || null,
   });
 
-  const now = new Date();
-  const placedAt = now.toISOString();
-  const seq = (await readJson<number>(SEQ_KEY, 0)) + 1;
-  await writeJson(SEQ_KEY, seq);
+  const inventory = await loadInventory();
+  if (error || !orderNo) return { ok: false, message: error?.message || 'We could not place your order.', inventory };
 
-  const c = params.customer;
-  const ref = (params.paymentRef || '').trim().slice(0, 40);
-  const order: OnlineOrder = {
-    id: `BT-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(seq, 4)}`,
-    customerId: c.id,
-    customerName: `${c.firstName} ${c.lastName}`,
-    username: c.username,
-    email: c.email,
-    phone: c.phone,
-    address,
-    items,
-    total: items.reduce((t, i) => t + i.price * i.quantity, 0),
-    payment: params.payment,
-    paid: false,
-    ...(ref ? { paymentRef: ref } : {}),
-    status: 'Order placed',
-    placedAt,
-    etaFrom: addDays(placedAt, 3),
-    etaTo: addDays(placedAt, 5),
-    history: [{ status: 'Order placed', at: placedAt }],
-  };
-  await writeJson(ORDERS_KEY, [order, ...(await loadOrders())]);
-  await logActivity('customer', c.username, 'Placed order', `${order.id} · ${peso(order.total)} · ${order.payment}`);
-  return { ok: true, order, inventory: result.inventory };
+  const order = await loadOrderByNo(orderNo as string);
+  if (!order) return { ok: false, message: 'Your order was saved, but we could not load it. Check My Orders.', inventory };
+
+  await logActivity('customer', params.customer.username, 'Placed order', `${order.id} · ${peso(order.total)} · ${order.payment}`);
+  return { ok: true, order, inventory };
 }
 
 // Used by the admin: change the delivery status and/or mark the order as paid.
+// A cancelled order puts its pieces back into stock (TRANSACTION cancel_order).
 export async function updateOrder(id: string, patch: { status?: OrderStatus; paid?: boolean }): Promise<OnlineOrder[]> {
-  const orders = await loadOrders();
-  const target = orders.find((o) => o.id === id);
-  if (!target) return orders;
+  const target = await loadOrderByNo(id);
+  if (!target) return loadOrders();
 
-  const next = orders.map((o) => {
-    if (o.id !== id) return o;
-    const updated: OnlineOrder = { ...o };
-    if (typeof patch.paid === 'boolean') updated.paid = patch.paid;
-    if (patch.status && patch.status !== o.status && o.status !== 'Cancelled') {
-      updated.status = patch.status;
-      updated.history = [...o.history, { status: patch.status, at: new Date().toISOString() }];
-      if (patch.status === 'Delivered' && o.payment === 'Cash on Delivery') updated.paid = true;
-    }
-    return updated;
+  const { error } = await supabase.rpc('update_order', {
+    p_order_no: id,
+    p_status: patch.status ?? null,
+    p_paid: typeof patch.paid === 'boolean' ? patch.paid : null,
   });
-  await writeJson(ORDERS_KEY, next);
 
-  const after = next.find((o) => o.id === id)!;
-  if (after.status !== target.status) await logStaffActivity('Order status', `${id}: ${target.status} → ${after.status}`);
-  if (after.paid !== target.paid) await logStaffActivity('Payment status', `${id}: marked ${after.paid ? 'paid' : 'unpaid'}`);
+  const orders = await loadOrders();
+  if (error) return orders;
 
-  // A cancelled order puts its pieces back into stock
-  if (after.status === 'Cancelled' && target.status !== 'Cancelled') {
-    await restockItems(target.items.map((l) => ({ productId: l.productId, size: l.size, quantity: l.quantity })));
+  const after = orders.find((o) => o.id === id);
+  if (after) {
+    if (after.status !== target.status) await logStaffActivity('Order status', `${id}: ${target.status} → ${after.status}`);
+    if (after.paid !== target.paid) await logStaffActivity('Payment status', `${id}: marked ${after.paid ? 'paid' : 'unpaid'}`);
   }
-  return next;
+  return orders;
 }
 
 // ---------- live updates ----------

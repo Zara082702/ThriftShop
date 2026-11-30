@@ -1,5 +1,4 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as Google from 'expo-auth-session/providers/google';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as WebBrowser from 'expo-web-browser';
@@ -11,6 +10,7 @@ import { CartModal } from '../../components/shop/CartModal';
 import ChatWidget from '../../components/shop/ChatWidget';
 import CheckoutModal from '../../components/shop/CheckoutModal';
 import ContactForm from '../../components/shop/ContactForm';
+import { completeGoogleLogin, signInWithGoogle } from '../../components/shop/googleAuth';
 import { cartIdOf, InventoryItem, loadInventory, parseCartId, priceFor, PRODUCT_CATEGORIES, ProductCategory, stockTotal } from '../../components/shop/inventoryStore';
 import MyOrdersModal from '../../components/shop/MyOrdersModal';
 import { PaymentMethodsModal } from '../../components/shop/PaymentMethodsModal';
@@ -211,12 +211,6 @@ export default function ThriftShopIndex() {
   const router = useRouter();
   const scrollRef = useRef<ScrollView>(null);
 
-  // --- Google Auth Hook ---
-  const [request, response, promptAsync] = Google.useAuthRequest({
-    androidClientId: 'YOUR_ANDROID_CLIENT_ID.apps.googleusercontent.com',
-    iosClientId: 'YOUR_IOS_CLIENT_ID.apps.googleusercontent.com',
-    webClientId: 'YOUR_WEB_CLIENT_ID.apps.googleusercontent.com',
-  });
 
   // --- States ---
   const [isLoggedIn, setIsLoggedIn] = useState(false);
@@ -274,7 +268,7 @@ export default function ThriftShopIndex() {
       }
       setStaffInfo(null);
       const customer = await getSessionCustomer();
-      if (customer) {
+      if (customer && customer.id) {
         setCurrentCustomer(customer);
         setUserRole('customer');
         setIsLoggedIn(true);
@@ -302,7 +296,7 @@ export default function ThriftShopIndex() {
   const refreshShared = useCallback(async () => {
     setInventory(await loadInventory());
     setInventoryLoaded(true);
-    if (currentCustomer) {
+    if (currentCustomer && currentCustomer.id) {
       const mine = await loadOrdersFor(currentCustomer.id);
       setActiveOrderCount(mine.filter((o) => o.status !== 'Delivered' && o.status !== 'Cancelled').length);
     } else {
@@ -317,20 +311,28 @@ export default function ThriftShopIndex() {
     }, [refreshShared])
   );
 
-  // Handle Google Response
-  useEffect(() => {
-    if (response?.type === 'success') {
-      handleGoogleLoginSuccess();
+// Google sign-in through Supabase. On the web, the page comes back from Google, so we finish here.
+useEffect(() => {
+  completeGoogleLogin().then(async (customer) => {
+    if (customer) {
+      await AsyncStorage.setItem('userRole', 'customer');
+      finishCustomerAuth(customer, `Welcome, ${customer.firstName}!`);
     }
-  }, [response]);
+  });
+}, []);
 
-  const handleGoogleLoginSuccess = async () => {
+const handleGoogleSignIn = async () => {
+  setAuthError('');
+  const result = await signInWithGoogle();
+  if (!result.ok) {
+    setAuthError(result.message || 'Google sign-in failed.');
+    return;
+  }
+  if (result.customer) {
     await AsyncStorage.setItem('userRole', 'customer');
-    setUserRole('customer');
-    setIsLoggedIn(true);
-    setShowLogin(false);
-    showToast('Signed in with Google. Create an account to place orders.');
-  };
+    finishCustomerAuth(result.customer, `Welcome, ${result.customer.firstName}!`);
+  }
+};
 
   const handleLogout = async () => {
     // Only remove the login data. AsyncStorage.clear() would also wipe the shared stock and orders.
@@ -404,7 +406,7 @@ export default function ThriftShopIndex() {
   // Called by the product cards. Returns true when the pieces were added.
   const addProductToCart = (item: InventoryItem, size: string, texture: string, style: string, qty: number): boolean => {
     // A registered account is required to buy
-    if (!currentCustomer) {
+    if (!currentCustomer || !currentCustomer.id) {
       openAuth('register');
       showToast('Please create an account or log in to buy.');
       return false;
@@ -452,7 +454,7 @@ export default function ThriftShopIndex() {
       return;
     }
     setShowCartModal(false);
-    if (!currentCustomer) {
+    if (!currentCustomer || !currentCustomer.id) {
       openAuth('register');
       showToast('Please create an account or log in to place your order.');
       return;
@@ -708,8 +710,8 @@ export default function ThriftShopIndex() {
                     <Text style={[styles.googleSignUpText, { color: Colors.primary }]}>CREATE A CUSTOMER ACCOUNT</Text>
                   </TouchableOpacity>
 
-                  <TouchableOpacity style={[styles.googleSignUpBtn, { marginTop: 10 }]} onPress={() => promptAsync()} disabled={!request}>
-                    <Text style={styles.googleSignUpText}>SIGN IN WITH GOOGLE ACCOUNT</Text>
+                  <TouchableOpacity style={[styles.googleSignUpBtn, { marginTop: 10 }]} onPress={handleGoogleSignIn}>
+                      <Text style={styles.googleSignUpText}>SIGN IN WITH GOOGLE ACCOUNT</Text>
                   </TouchableOpacity>
                 </>
               )}

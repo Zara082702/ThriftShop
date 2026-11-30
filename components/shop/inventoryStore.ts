@@ -1,6 +1,7 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { supabase } from '../../lib/supabase';
 
 // One shared product list for the customer shop (index) and the admin screen.
+// The list now lives in Supabase (tables product_type, variation_details, inventory_stock).
 // Stock is counted per size. Customers also choose a texture and a style for each piece.
 
 export type ProductCategory = 'BEDSHEETS' | 'PILLOWCASES' | 'COMFORTERS' | 'BLANKETS';
@@ -82,98 +83,161 @@ export const DEFAULT_INVENTORY: InventoryItem[] = PRODUCT_CATEGORIES.flatMap((ca
   })
 );
 
-const INVENTORY_KEY = 'bt_inventory_v2';
+type StockLine = { productId: string; size: string; quantity: number };
+
+const indexIn = (list: string[], value: string) => {
+  const i = list.indexOf(value);
+  return i === -1 ? 999 : i;
+};
+
+// Turns one database row (product + options + stock per size) into the InventoryItem the screens use
+function toItem(r: any): InventoryItem {
+  const category = String(r.category?.category_name ?? 'BEDSHEETS') as ProductCategory;
+  const sizeOrder = SIZE_OPTIONS[category] ?? [];
+  const stock: Record<string, number> = {};
+  [...(r.inventory_stock ?? [])]
+    .sort((a: any, b: any) => indexIn(sizeOrder, a.size) - indexIn(sizeOrder, b.size))
+    .forEach((s: any) => {
+      stock[s.size] = s.current_quantity;
+    });
+  const options = r.variation_details ?? [];
+  const textures = options.map((v: any) => v.texture).filter(Boolean) as string[];
+  const styles = options.map((v: any) => v.style).filter(Boolean) as string[];
+  return {
+    id: r.app_id,
+    sku: r.sku,
+    name: r.product_name,
+    category,
+    basePrice: Number(r.base_price),
+    stock,
+    textures: textures.sort((a, b) => indexIn(TEXTURE_OPTIONS, a) - indexIn(TEXTURE_OPTIONS, b)),
+    styles: styles.sort((a, b) => indexIn(STYLE_OPTIONS, a) - indexIn(STYLE_OPTIONS, b)),
+    active: !!r.is_active,
+  };
+}
+
+// Sends one product (new or edited) to the database: PROCEDURE add_inventory_item
+async function saveProduct(item: InventoryItem): Promise<void> {
+  const prices: Record<string, number> = {};
+  sizesOf(item).forEach((s) => (prices[s] = priceFor(item, s)));
+  const { error } = await supabase.rpc('save_product', {
+    p: {
+      app_id: item.id,
+      sku: item.sku,
+      name: item.name,
+      category: item.category,
+      base_price: item.basePrice,
+      active: item.active,
+      stock: item.stock,
+      prices,
+      textures: item.textures,
+      styles: item.styles,
+    },
+  });
+  if (error) throw new Error(error.message);
+}
+
+let lastGood: InventoryItem[] | null = null;
+let seeding: Promise<void> | null = null;
+
+const SELECT_PRODUCTS = `
+  product_type_id, app_id, sku, product_name, base_price, is_active,
+  category ( category_name ),
+  variation_details ( texture, style ),
+  inventory_stock ( size, current_quantity )
+`;
+
+async function fetchProducts(): Promise<InventoryItem[]> {
+  const { data, error } = await supabase.from('product_type').select(SELECT_PRODUCTS).order('product_type_id');
+  if (error) throw new Error(error.message);
+  const items: InventoryItem[] = ((data ?? []) as any[]).map(toItem);
+  // products added by the admin (ids start with "n") show first, newest on top
+  const added = items.filter((i) => /^n\d/.test(i.id)).sort((a, b) => b.id.localeCompare(a.id));
+  const original = items.filter((i) => !/^n\d/.test(i.id));
+  return [...added, ...original];
+}
+
+// First run only: the database is empty, so we put your default products in it.
+async function seedDefaults(): Promise<void> {
+  if (!seeding) {
+    seeding = (async () => {
+      for (const item of DEFAULT_INVENTORY) await saveProduct(item);
+    })().finally(() => {
+      seeding = null;
+    });
+  }
+  return seeding;
+}
 
 export async function loadInventory(): Promise<InventoryItem[]> {
   try {
-    const raw = await AsyncStorage.getItem(INVENTORY_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return (parsed as InventoryItem[]).filter((i) => i && i.stock);
+    let items = await fetchProducts();
+    if (items.length === 0) {
+      await seedDefaults();
+      items = await fetchProducts();
     }
+    lastGood = items;
+    return items;
   } catch {
-    // fall through to the default list
+    // no connection: keep the app usable with the last list we saw
+    return lastGood ?? DEFAULT_INVENTORY;
   }
-  return DEFAULT_INVENTORY;
 }
 
+// Saves a whole list: only the products that changed are sent to the database.
 export async function saveInventory(items: InventoryItem[]): Promise<void> {
-  try {
-    await AsyncStorage.setItem(INVENTORY_KEY, JSON.stringify(items));
-  } catch {
-    // storage unavailable
+  const before = await loadInventory();
+  await syncChanges(before, items);
+}
+
+const plain = (i: InventoryItem) => JSON.stringify({ ...i, isNew: undefined });
+
+async function syncChanges(before: InventoryItem[], after: InventoryItem[]): Promise<void> {
+  for (const item of after) {
+    const old = before.find((b) => b.id === item.id);
+    if (!old || plain(old) !== plain(item)) await saveProduct(item);
+  }
+  for (const old of before) {
+    if (!after.some((a) => a.id === old.id)) {
+      const { error } = await supabase.rpc('delete_product', { p_app_id: old.id });
+      if (error) throw new Error(error.message);
+    }
   }
 }
 
-// Every stock change goes through this queue: it reads the latest stock, applies your change
-// and saves it, one change at a time, so the admin and the customers never overwrite each other.
+// Every change goes through this queue, one at a time, so the admin and the customers never collide.
 let queue: Promise<unknown> = Promise.resolve();
 export function mutateInventory(change: (items: InventoryItem[]) => InventoryItem[]): Promise<InventoryItem[]> {
   const run = queue.then(async () => {
-    const next = change(await loadInventory());
-    await saveInventory(next);
-    return next;
+    const before = await loadInventory();
+    const after = change(before);
+    try {
+      await syncChanges(before, after);
+    } catch {
+      // the database refused the change: fall through and show what is really saved
+    }
+    return loadInventory();
   });
   queue = run.catch(() => undefined);
   return run;
 }
 
-type StockLine = { productId: string; size: string; quantity: number };
-
 // Checks the stock of every line and, only if everything is available, deducts it (all or nothing).
+// Runs in the database as ONE transaction: it rolls back by itself if any line fails.
 export async function purchaseItems(
   lines: StockLine[]
 ): Promise<{ ok: boolean; message?: string; inventory: InventoryItem[] }> {
-  const wanted: Record<string, number> = {};
-  lines.forEach((l) => {
-    const key = `${l.productId}|${l.size}`;
-    wanted[key] = (wanted[key] || 0) + l.quantity;
+  const { error } = await supabase.rpc('purchase_stock', {
+    p_lines: lines.map((l) => ({ app_id: l.productId, size: l.size, quantity: l.quantity })),
   });
-
-  const problem = { text: '' };
-  const inventory = await mutateInventory((current) => {
-    for (const key of Object.keys(wanted)) {
-      const [productId, size] = key.split('|');
-      const product = current.find((i) => i.id === productId);
-      if (!product || !product.active || !(size in product.stock)) {
-        problem.text = 'An item in your cart is no longer available.';
-        return current;
-      }
-      if (product.stock[size] < wanted[key]) {
-        problem.text = `Only ${product.stock[size]} of ${product.name} (${size}) left. Please update your cart.`;
-        return current;
-      }
-    }
-    return current.map((i) => {
-      const stock = { ...i.stock };
-      let changed = false;
-      Object.keys(stock).forEach((size) => {
-        const q = wanted[`${i.id}|${size}`];
-        if (q) {
-          stock[size] = Math.max(0, stock[size] - q);
-          changed = true;
-        }
-      });
-      return changed ? { ...i, stock } : i;
-    });
-  });
-
-  return problem.text ? { ok: false, message: problem.text, inventory } : { ok: true, inventory };
+  const inventory = await loadInventory();
+  return error ? { ok: false, message: error.message, inventory } : { ok: true, inventory };
 }
 
 // Puts pieces back into stock (used when an order is cancelled)
-export function restockItems(lines: StockLine[]): Promise<InventoryItem[]> {
-  return mutateInventory((items) =>
-    items.map((i) => {
-      const stock = { ...i.stock };
-      let changed = false;
-      lines.forEach((l) => {
-        if (l.productId === i.id && l.size in stock) {
-          stock[l.size] += l.quantity;
-          changed = true;
-        }
-      });
-      return changed ? { ...i, stock } : i;
-    })
-  );
+export async function restockItems(lines: StockLine[]): Promise<InventoryItem[]> {
+  await supabase.rpc('restock_lines', {
+    p_lines: lines.map((l) => ({ app_id: l.productId, size: l.size, quantity: l.quantity })),
+  });
+  return loadInventory();
 }

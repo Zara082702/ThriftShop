@@ -5,9 +5,9 @@
 export const GCASH_QR = require('../../assets/gcash-qr.jpg');
 
 export const BANK_DETAILS = {
-  bankName: 'Your Bank Name',
-  accountName: "Baker's Thrift Shop",
-  accountNumber: '0000 0000 0000',
+  bankName: 'Asia United Bank',
+  accountName: "Frederick Baker",
+  accountNumber: '09-26141252-63',
 };
 
 export const GCASH_INSTRUCTIONS =
