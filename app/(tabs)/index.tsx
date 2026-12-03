@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -7,20 +7,19 @@ import { Animated, ImageBackground, Modal, SafeAreaView, ScrollView, StyleSheet,
 import { logActivity, logStaffActivity } from '../../components/shop/activityStore';
 import AdminLoginForm from '../../components/shop/AdminLoginForm';
 import { CartModal } from '../../components/shop/CartModal';
+import { useCart } from '../../components/shop/cartStore';
 import ChatWidget from '../../components/shop/ChatWidget';
 import CheckoutModal from '../../components/shop/CheckoutModal';
 import ContactForm from '../../components/shop/ContactForm';
 import { completeGoogleLogin, signInWithGoogle } from '../../components/shop/googleAuth';
-import { cartIdOf, InventoryItem, loadInventory, parseCartId, priceFor, PRODUCT_CATEGORIES, ProductCategory, stockTotal } from '../../components/shop/inventoryStore';
+import { InventoryItem, loadInventory, parseCartId, PRODUCT_CATEGORIES, ProductCategory, stockTotal } from '../../components/shop/inventoryStore';
 import MyOrdersModal from '../../components/shop/MyOrdersModal';
 import { PaymentMethodsModal } from '../../components/shop/PaymentMethodsModal';
-import ProductCard from '../../components/shop/ProductCard';
 import RegisterForm from '../../components/shop/RegisterForm';
 import { clearSession, getSessionCustomer, loadOrdersFor, loginCustomer, PublicCustomer, subscribeToChanges } from '../../components/shop/shopStore';
 import { getStaffSession, logoutStaff, StaffSession } from '../../components/shop/staffStore';
-import type { CartItem } from '../../components/shop/types';
 
-// Initialize WebBrowser for Auth Session
+
 WebBrowser.maybeCompleteAuthSession();
 
 const Colors = {
@@ -46,9 +45,7 @@ const capitalize = (s: string) => s.charAt(0) + s.slice(1).toLowerCase();
 const categoryEmoji = (c: ProductCategory) =>
   c === 'BEDSHEETS' ? '🛏️' : c === 'PILLOWCASES' ? '☁️' : c === 'COMFORTERS' ? '🧥' : '🧣';
 
-// ======================================================================
-// Left sidebar
-// ======================================================================
+
 function DrawerItem({
   icon,
   label,
@@ -153,7 +150,7 @@ function SideDrawer(props: SideDrawerProps) {
               </>
             ) : (
               <>
-                <Text style={styles.sectionLabel}>SHOP</Text>
+                <Text style={styles.sectionLabel}>SHOP BY CATEGORY</Text>
                 <DrawerItem icon="🛍️" label="All products" onPress={() => props.onShop('ALL')} />
                 {PRODUCT_CATEGORIES.map((c) => (
                   <DrawerItem
@@ -204,15 +201,12 @@ function SideDrawer(props: SideDrawerProps) {
   );
 }
 
-// ======================================================================
-// Main page
-// ======================================================================
+
 export default function ThriftShopIndex() {
   const router = useRouter();
-  const scrollRef = useRef<ScrollView>(null);
+  const params = useLocalSearchParams<{ auth?: string; open?: string }>();
 
 
-  // --- States ---
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [userRole, setUserRole] = useState<Role>(null);
   const [currentCustomer, setCurrentCustomer] = useState<PublicCustomer | null>(null);
@@ -229,18 +223,14 @@ export default function ThriftShopIndex() {
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
 
-  const [cartItems, setCartItems] = useState<CartItem[]>([]);
+  // Cart is shared with the Shop page
+  const [cartItems, setCartItems] = useCart();
   const [activeOrderCount, setActiveOrderCount] = useState(0);
 
-  // Shop (live stock shared with the admin screen)
-  const [inventory, setInventory] = useState<InventoryItem[]>([]);
-  const [inventoryLoaded, setInventoryLoaded] = useState(false);
-  const [shopFilter, setShopFilter] = useState<ShopFilter>('ALL');
-  const [shopQuery, setShopQuery] = useState('');
-  const [inStockOnly, setInStockOnly] = useState(false);
-  const [shopY, setShopY] = useState(0);
 
-  // Toast (Alert.alert does not show in a web browser, so we use our own banner)
+  const [inventory, setInventory] = useState<InventoryItem[]>([]);
+
+
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = (message: string) => {
@@ -249,7 +239,7 @@ export default function ThriftShopIndex() {
     toastTimer.current = setTimeout(() => setToast(null), 2800);
   };
 
-  // --- Login state: re-checked every time this page is shown (e.g. after logging out of the admin) ---
+
   const syncSession = useCallback(async () => {
     try {
       let role = await AsyncStorage.getItem('userRole');
@@ -262,7 +252,7 @@ export default function ThriftShopIndex() {
         return;
       }
       if (role === 'employee') {
-        // There is no valid admin sign-in behind this, so it is not trusted
+
         await AsyncStorage.removeItem('userRole');
         role = null;
       }
@@ -292,10 +282,9 @@ export default function ThriftShopIndex() {
     }, [syncSession])
   );
 
-  // Live refresh: stock + the number of the customer's active orders, every few seconds
+
   const refreshShared = useCallback(async () => {
     setInventory(await loadInventory());
-    setInventoryLoaded(true);
     if (currentCustomer && currentCustomer.id) {
       const mine = await loadOrdersFor(currentCustomer.id);
       setActiveOrderCount(mine.filter((o) => o.status !== 'Delivered' && o.status !== 'Cancelled').length);
@@ -311,31 +300,31 @@ export default function ThriftShopIndex() {
     }, [refreshShared])
   );
 
-// Google sign-in through Supabase. On the web, the page comes back from Google, so we finish here.
-useEffect(() => {
-  completeGoogleLogin().then(async (customer) => {
-    if (customer) {
-      await AsyncStorage.setItem('userRole', 'customer');
-      finishCustomerAuth(customer, `Welcome, ${customer.firstName}!`);
-    }
-  });
-}, []);
 
-const handleGoogleSignIn = async () => {
-  setAuthError('');
-  const result = await signInWithGoogle();
-  if (!result.ok) {
-    setAuthError(result.message || 'Google sign-in failed.');
-    return;
-  }
-  if (result.customer) {
-    await AsyncStorage.setItem('userRole', 'customer');
-    finishCustomerAuth(result.customer, `Welcome, ${result.customer.firstName}!`);
-  }
-};
+  useEffect(() => {
+    completeGoogleLogin().then(async (customer) => {
+      if (customer) {
+        await AsyncStorage.setItem('userRole', 'customer');
+        finishCustomerAuth(customer, `Welcome, ${customer.firstName}!`);
+      }
+    });
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setAuthError('');
+    const result = await signInWithGoogle();
+    if (!result.ok) {
+      setAuthError(result.message || 'Google sign-in failed.');
+      return;
+    }
+    if (result.customer) {
+      await AsyncStorage.setItem('userRole', 'customer');
+      finishCustomerAuth(result.customer, `Welcome, ${result.customer.firstName}!`);
+    }
+  };
 
   const handleLogout = async () => {
-    // Only remove the login data. AsyncStorage.clear() would also wipe the shared stock and orders.
+
     if (staffInfo) await logStaffActivity('Staff sign out');
     else if (currentCustomer) await logActivity('customer', currentCustomer.username, 'Logged out');
     await logoutStaff();
@@ -348,7 +337,7 @@ const handleGoogleSignIn = async () => {
     setShowDrawer(false);
   };
 
-  // --- Auth ---
+
   const openAuth = (mode: AuthMode) => {
     setAuthMode(mode);
     setAuthError('');
@@ -382,7 +371,7 @@ const handleGoogleSignIn = async () => {
     finishCustomerAuth(customer, `Account created! Welcome, ${customer.firstName}.`);
   };
 
-  // Called only after the admin typed a correct email and password
+
   const handleAdminSuccess = async (session: StaffSession) => {
     await clearSession();
     setCurrentCustomer(null);
@@ -394,7 +383,7 @@ const handleGoogleSignIn = async () => {
     router.replace('/admin');
   };
 
-  // --- Cart ---
+
   const cartQtyFor = (productId: string, size: string) =>
     cartItems
       .filter((c) => {
@@ -402,30 +391,6 @@ const handleGoogleSignIn = async () => {
         return p.productId === productId && p.size === size;
       })
       .reduce((t, c) => t + c.quantity, 0);
-
-  // Called by the product cards. Returns true when the pieces were added.
-  const addProductToCart = (item: InventoryItem, size: string, texture: string, style: string, qty: number): boolean => {
-    // A registered account is required to buy
-    if (!currentCustomer || !currentCustomer.id) {
-      openAuth('register');
-      showToast('Please create an account or log in to buy.');
-      return false;
-    }
-    const remaining = (item.stock[size] || 0) - cartQtyFor(item.id, size);
-    if (qty > remaining) {
-      showToast(remaining <= 0 ? `You already have all available ${size} pieces in your cart.` : `Only ${remaining} more available in ${size}.`);
-      return false;
-    }
-    const itemId = cartIdOf(item.id, size, texture, style);
-    setCartItems((current) => {
-      const existing = current.find((i) => i.id === itemId);
-      if (existing) return current.map((i) => (i.id === itemId ? { ...i, quantity: i.quantity + qty } : i));
-      return [...current, { id: itemId, name: item.name, size, color: `${texture} · ${style}`, price: priceFor(item, size), quantity: qty }];
-    });
-    showToast(`Added ${qty}x ${item.name} (${size}) to your cart.`);
-    logActivity('customer', currentCustomer.username, 'Added to cart', `${qty}x ${item.name} · ${size} · ${texture} · ${style}`);
-    return true;
-  };
 
   const updateCartQuantity = (itemId: string, change: number) => {
     if (change > 0) {
@@ -462,22 +427,24 @@ const handleGoogleSignIn = async () => {
     setShowCheckout(true);
   };
 
-  // --- Shop helpers ---
-  const scrollToShop = () => {
-    setTimeout(() => scrollRef.current?.scrollTo({ y: Math.max(0, shopY - 100), animated: true }), 60);
-  };
+  // Requests coming from the Shop page (e.g. "log in to buy", "open my cart")
+  useEffect(() => {
+    if (params.auth === 'login' || params.auth === 'register') {
+      openAuth(params.auth);
+      showToast('Please create an account or log in to buy.');
+      router.setParams({ auth: undefined });
+    } else if (params.open === 'cart') {
+      setShowCartModal(true);
+      router.setParams({ open: undefined });
+    }
+  }, [params.auth, params.open]);
 
-  const goShop = (filter: ShopFilter) => {
-    setShopFilter(filter);
+
+  // Opens the separate Shop page (optionally pre-filtered by category)
+  const openShopPage = (filter: ShopFilter = 'ALL') => {
     setShowDrawer(false);
-    scrollToShop();
+    router.push({ pathname: '/shop', params: { filter } });
   };
-
-  const visibleProducts = inventory
-    .filter((i) => i.active)
-    .filter((i) => shopFilter === 'ALL' || i.category === shopFilter)
-    .filter((i) => i.name.toLowerCase().includes(shopQuery.trim().toLowerCase()))
-    .filter((i) => !inStockOnly || stockTotal(i) > 0);
 
   const categoryCounts: Record<ProductCategory, number> = { BEDSHEETS: 0, PILLOWCASES: 0, COMFORTERS: 0, BLANKETS: 0 };
   inventory.forEach((i) => {
@@ -522,7 +489,7 @@ const handleGoogleSignIn = async () => {
           activeOrderCount={activeOrderCount}
           categoryCounts={categoryCounts}
           onClose={() => setShowDrawer(false)}
-          onShop={goShop}
+          onShop={openShopPage}
           onOpenCart={() => { setShowDrawer(false); setShowCartModal(true); }}
           onOpenOrders={() => { setShowDrawer(false); setShowMyOrders(true); }}
           onOpenPayments={() => { setShowDrawer(false); setShowPaymentMethodsModal(true); }}
@@ -541,9 +508,11 @@ const handleGoogleSignIn = async () => {
           <Text style={styles.logoText}>MENU</Text>
         </View>
         <View style={styles.navRight}>
-          <TouchableOpacity style={styles.navLink} onPress={scrollToShop}>
-            <Text style={styles.navLinkText}>SHOP</Text>
-          </TouchableOpacity>
+          {userRole !== 'employee' && (
+            <TouchableOpacity style={styles.navLink} onPress={() => openShopPage('ALL')}>
+              <Text style={styles.navLinkText}>SHOP</Text>
+            </TouchableOpacity>
+          )}
           {currentCustomer && (
             <TouchableOpacity style={styles.navCartBtn} onPress={() => setShowCartModal(true)}>
               <Text style={styles.navCartText}>🛒 {cartItemCount}</Text>
@@ -564,15 +533,15 @@ const handleGoogleSignIn = async () => {
         </View>
       </View>
 
-      <ScrollView ref={scrollRef} showsVerticalScrollIndicator={false}>
+      <ScrollView showsVerticalScrollIndicator={false}>
         <ImageBackground source={require('../../assets/towel_background.jpg')} style={styles.heroBackground}>
           <View style={styles.heroOverlay}>
-            <Text style={styles.heroTitle}>Pillow Paradise</Text>
-            <Text style={styles.heroSubText}>Affordable Sheets in Baker's Thrift Shop</Text>
+            <Text style={styles.heroTitle}>Baker's Thrift Shop</Text>
+            <Text style={styles.heroSubText}>Affordable sheets that feel like luxury hotel bedding without the hefty price tag</Text>
             <View style={styles.heroDivider} />
-            <Text style={styles.heroDesc}>Transform your bedroom into a sanctuary with our premium collection of bedsheets, pillowcases, and comforters. High-end feel without the price tag.</Text>
+            <Text style={styles.heroDesc}>Transform your bedroom into a sanctuary with our premium collection of bedsheets, pillowcases, and comforters.</Text>
             {userRole !== 'employee' && (
-              <TouchableOpacity style={styles.heroShopBtn} onPress={scrollToShop}>
+              <TouchableOpacity style={styles.heroShopBtn} onPress={() => openShopPage('ALL')}>
                 <Text style={styles.heroShopBtnText}>SHOP NOW</Text>
               </TouchableOpacity>
             )}
@@ -586,71 +555,6 @@ const handleGoogleSignIn = async () => {
             <View style={styles.feedbackCard}><Text style={styles.feedbackName}>Jhun Debri</Text><Text style={styles.starRating}>★★★★★</Text><Text style={styles.feedbackText}>"Worth the price! Will recommend this shop to my Family and Friends!"</Text></View>
           </View>
         </View>
-
-        {/* ================= SHOP BY CATEGORY (live stock) ================= */}
-        {userRole !== 'employee' && (
-          <View style={styles.shopSection} onLayout={(e) => setShopY(e.nativeEvent.layout.y)}>
-            <Text style={styles.shopTitle}>Shop by Category</Text>
-            <Text style={styles.shopSubtitle}>Browse our bedsheets, pillowcases, comforters and blankets.</Text>
-            <Text style={styles.liveText}>● Stock updates live</Text>
-
-            {!currentCustomer && (
-              <View style={styles.accountNotice}>
-                <Text style={styles.accountNoticeText}>Create a free account to place orders and track your delivery.</Text>
-                <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
-                  <TouchableOpacity style={styles.noticeBtn} onPress={() => openAuth('register')}>
-                    <Text style={styles.noticeBtnText}>Sign up</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.noticeBtnOutline} onPress={() => openAuth('login')}>
-                    <Text style={styles.noticeBtnOutlineText}>Log in</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            )}
-
-            <TextInput
-              style={styles.shopSearch}
-              placeholder="Search products..."
-              placeholderTextColor="#999"
-              value={shopQuery}
-              onChangeText={setShopQuery}
-            />
-
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, marginBottom: 14 }}>
-              {(['ALL', ...PRODUCT_CATEGORIES] as ShopFilter[]).map((c) => (
-                <TouchableOpacity
-                  key={c}
-                  style={[styles.filterChip, shopFilter === c && styles.filterChipActive]}
-                  onPress={() => setShopFilter(c)}
-                >
-                  <Text style={[styles.filterChipText, shopFilter === c && styles.filterChipTextActive]}>
-                    {c === 'ALL' ? '📦 All' : `${categoryEmoji(c)} ${capitalize(c)}`}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-              <TouchableOpacity
-                style={[styles.filterChip, styles.stockChip, inStockOnly && styles.stockChipActive]}
-                onPress={() => setInStockOnly((v) => !v)}
-              >
-                <Text style={[styles.filterChipText, inStockOnly && styles.filterChipTextActive]}>
-                  {inStockOnly ? '✓ In stock only' : 'In stock only'}
-                </Text>
-              </TouchableOpacity>
-            </ScrollView>
-
-            {!inventoryLoaded ? (
-              <Text style={styles.shopEmpty}>Loading available stock...</Text>
-            ) : visibleProducts.length === 0 ? (
-              <Text style={styles.shopEmpty}>No products match your search. Try another category.</Text>
-            ) : (
-              <View style={styles.productGrid}>
-                {visibleProducts.map((item) => (
-                  <ProductCard key={item.id} item={item} cartQty={cartQtyFor} onAdd={addProductToCart} />
-                ))}
-              </View>
-            )}
-          </View>
-        )}
 
         <ImageBackground source={require('../../assets/index1.jpg')} style={styles.inquirySection}>
           <View style={styles.inquiryOverlay}>
@@ -711,7 +615,7 @@ const handleGoogleSignIn = async () => {
                   </TouchableOpacity>
 
                   <TouchableOpacity style={[styles.googleSignUpBtn, { marginTop: 10 }]} onPress={handleGoogleSignIn}>
-                      <Text style={styles.googleSignUpText}>SIGN IN WITH GOOGLE ACCOUNT</Text>
+                    <Text style={styles.googleSignUpText}>SIGN IN WITH GOOGLE ACCOUNT</Text>
                   </TouchableOpacity>
                 </>
               )}
@@ -748,7 +652,7 @@ const handleGoogleSignIn = async () => {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.white },
 
-  // ----- Top bar -----
+
   navBar: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10, backgroundColor: 'rgba(0,0,0,0.7)', height: 100, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingTop: 40 },
   hamburgerBtn: { marginRight: 15, width: 25, height: 18, justifyContent: 'space-between' },
   hamburgerLine: { width: '100%', height: 3, backgroundColor: 'white', borderRadius: 2 },
@@ -761,7 +665,7 @@ const styles = StyleSheet.create({
   loginBtn: { backgroundColor: Colors.secondary, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 4 },
   loginBtnText: { color: 'white', fontWeight: 'bold', fontSize: 11 },
 
-  // ----- Left sidebar -----
+
   drawerOverlay: { ...StyleSheet.absoluteFillObject, zIndex: 100, flexDirection: 'row' },
   drawerBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)' },
   drawerContent: { width: 290, backgroundColor: Colors.white, height: '100%', paddingHorizontal: 18, paddingTop: 36, paddingBottom: 14, borderRightWidth: 1, borderRightColor: Colors.border },
@@ -793,11 +697,11 @@ const styles = StyleSheet.create({
   loginSidebarBtn: { paddingVertical: 12, borderRadius: 10, backgroundColor: Colors.primary, alignItems: 'center' },
   loginSidebarBtnText: { color: Colors.white, fontWeight: 'bold', fontSize: 13 },
 
-  // ----- Toast -----
+
   toast: { position: 'absolute', top: 110, alignSelf: 'center', backgroundColor: '#212529', paddingVertical: 10, paddingHorizontal: 18, borderRadius: 24, maxWidth: '88%', zIndex: 999, elevation: 10 },
   toastText: { color: Colors.white, fontSize: 13, fontWeight: '600', textAlign: 'center' },
 
-  // ----- Hero / feedback -----
+
   heroBackground: { width: '100%', height: 600 },
   heroOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.3)', justifyContent: 'center', alignItems: 'center', padding: 40 },
   heroTitle: { color: 'white', fontSize: 42, fontWeight: 'bold', textAlign: 'center' },
@@ -814,35 +718,14 @@ const styles = StyleSheet.create({
   starRating: { color: Colors.accent, marginVertical: 5 },
   feedbackText: { fontSize: 11, fontStyle: 'italic' },
 
-  // ----- Shop -----
-  shopSection: { backgroundColor: Colors.background, paddingHorizontal: 20, paddingVertical: 36 },
-  shopTitle: { fontSize: 26, fontWeight: 'bold', color: Colors.primary, textAlign: 'center' },
-  shopSubtitle: { fontSize: 13, color: '#666', textAlign: 'center', marginTop: 6, lineHeight: 19 },
-  liveText: { fontSize: 11, color: Colors.success, fontWeight: 'bold', textAlign: 'center', marginTop: 4, marginBottom: 18 },
-  accountNotice: { backgroundColor: Colors.cream, borderRadius: 12, padding: 14, marginBottom: 16, borderWidth: 1, borderColor: '#E3D2C3' },
-  accountNoticeText: { color: Colors.primary, fontSize: 13, fontWeight: '600' },
-  noticeBtn: { backgroundColor: Colors.primary, paddingVertical: 9, paddingHorizontal: 20, borderRadius: 8 },
-  noticeBtnText: { color: Colors.white, fontWeight: 'bold', fontSize: 12 },
-  noticeBtnOutline: { borderWidth: 1, borderColor: Colors.primary, paddingVertical: 9, paddingHorizontal: 20, borderRadius: 8 },
-  noticeBtnOutlineText: { color: Colors.primary, fontWeight: 'bold', fontSize: 12 },
-  shopSearch: { backgroundColor: Colors.white, borderWidth: 1, borderColor: '#ddd', borderRadius: 24, paddingHorizontal: 18, height: 44, fontSize: 14, color: Colors.black, marginBottom: 14 },
-  filterChip: { backgroundColor: Colors.white, borderWidth: 1, borderColor: '#ddd', paddingHorizontal: 16, paddingVertical: 9, borderRadius: 20, marginRight: 8 },
-  filterChipActive: { backgroundColor: Colors.primary, borderColor: Colors.primary },
-  filterChipText: { fontSize: 13, fontWeight: '600', color: Colors.secondary },
-  filterChipTextActive: { color: Colors.white },
-  stockChip: { borderStyle: 'dashed' },
-  stockChipActive: { backgroundColor: Colors.success, borderColor: Colors.success, borderStyle: 'solid' },
-  shopEmpty: { textAlign: 'center', color: Colors.muted, paddingVertical: 40, fontSize: 14 },
-  productGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 16, justifyContent: 'center' },
 
-  // ----- "Get in touch" banner -----
   inquirySection: { width: '100%', height: 350 },
   inquiryOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center' },
   inquiryTitle: { color: 'white', fontSize: 28, fontWeight: 'bold' },
   downloadBtn: { backgroundColor: 'white', paddingHorizontal: 30, paddingVertical: 15, borderRadius: 30, marginTop: 30 },
   downloadText: { fontWeight: 'bold' },
 
-  // ----- Auth -----
+
   authContainer: { flex: 1, backgroundColor: 'white' },
   closeAuth: { padding: 20, alignSelf: 'flex-end' },
   authContent: { paddingBottom: 40 },

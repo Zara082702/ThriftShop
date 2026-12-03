@@ -8,8 +8,19 @@ export default function TabLayout() {
       <Tabs.Screen
         name="index"
         options={{
-          title: 'Shop',
+          title: 'Home',
           headerShown: false,
+          tabBarIcon: ({ color }) => <Text style={{ color }}>🏠</Text>,
+        }}
+      />
+      <Tabs.Screen
+        name="shop"
+        options={{
+          title: 'Shop',
+          // Separate Shop page: reached from the side-drawer / SHOP links, full screen.
+          href: null,
+          headerShown: false,
+          tabBarStyle: { display: 'none' },
           tabBarIcon: ({ color }) => <Text style={{ color }}>🛍️</Text>,
         }}
       />
